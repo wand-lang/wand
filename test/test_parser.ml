@@ -472,11 +472,15 @@ let test_constr_positional () =
   e "a single parenthesised argument is just that argument"
     "Some (1)"
     (App (Constr "Some", Int 1));
-  (* After a space, empty parentheses are the unit. Against the name they
-     are a field list naming no fields (#207). *)
+  (* Empty parentheses are the bare form with a space before them or
+     without one (#231): the unit where the constructor carries one value,
+     a field list naming no fields where it has fields. *)
   e "the unit after a space"
     "Some ()"
-    (App (Constr "Some", Unit));
+    (ConstrBare ("Some", []));
+  e "a bracket of names after a space"
+    "Some (x)"
+    (ConstrBare ("Some", ["x"]));
   e "no fields against the name"
     "Stats()"
     (ConstrBare ("Stats", []));
@@ -990,9 +994,13 @@ let test_constr_named_pats () =
     (Match (Var "p", [
       (PConstrBare ("Point", ["x"; "y"]), None, Var "x")
     ]));
-  (* After a space, the bracket is an argument: a tuple (#207). *)
-  e "a space makes it a tuple"
+  (* A space before the bracket changes nothing (#231). A tuple payload of
+     names is written in a bracket of its own. *)
+  e "a space changes nothing"
     "match p with\n| Point (x, y) -> x"
+    (parse "match p with\n| Point(x, y) -> x");
+  e "a bracket of its own makes it a tuple"
+    "match p with\n| Point ((x, y)) -> x"
     (Match (Var "p", [
       (PConstr ("Point", [PTuple [PVar "x"; PVar "y"]]), None, Var "x")
     ]));
@@ -1004,8 +1012,11 @@ let test_constr_named_pats () =
     (Match (Var "c", [
       (PConstrBare ("Circle", ["r"]), None, Var "r")
     ]));
-  e "one identifier after a space is the payload"
+  e "and after a space (#231)"
     "match c with\n| Circle (r) -> r"
+    (parse "match c with\n| Circle(r) -> r");
+  e "with no bracket it is the payload"
+    "match c with\n| Circle r -> r"
     (Match (Var "c", [
       (PConstr ("Circle", [PVar "r"]), None, Var "r")
     ]));

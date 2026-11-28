@@ -623,44 +623,50 @@ let test_a_constructor_and_its_bracket_are_kept () =
       "let h = Ok (Some true)";
       "let k = Ok Some (true)" ]
 
-(* A payload against a constructor's name is a type error, and the checker
-   reads it from the text, so the bracket stays against the name. Written
-   with a space, the file the checker refused came back as one it took
-   (#219). Found by test/fuzz. *)
-let test_a_payload_against_the_name_is_kept () =
-  List.iter (fun src -> fmt_eq src src src)
-    [ "Error(\"\")";
-      "let a = Wrap(1)";
-      "let a = Rect(1, v + 1)";
-      "let a = f Some([1]) 2";
-      "let a = Option.Some(1)";
-      "let v =\n  match r with\n  | Some(1) -> 1\n  | Rect(1, 2) -> 2\n  | Option.Some(3) -> 3";
-      "let k = f Some (1)" ];
-  (* After an item whose layout lexed a rendering of its own. *)
-  fmt_eq "after a call" "let f x = g (h x) x\nError(\"3\")"
-    "let f x = g (h x) x\nError(\"3\")"
+(* A bracket after a constructor reads the same with a space before it and
+   without one (#231), so a payload is written after a space, the way it is
+   everywhere else. The checker used to refuse a payload against the name,
+   reading the space from the text, and the formatter had to keep each one
+   where it was written: written with a space, a file the checker refused
+   came back as one it took (#219). Found by test/fuzz. *)
+let test_a_payload_is_written_after_a_space () =
+  List.iter (fun (src, want) -> fmt_eq src src want)
+    [ ("Error(\"\")", "Error \"\"");
+      ("let a = Wrap(1)", "let a = Wrap 1");
+      ("let a = Rect(1, v + 1)", "let a = Rect (1, v + 1)");
+      ("let a = f Some([1]) 2", "let a = f Some ([1]) 2");
+      ("let v =\n  match r with\n  | Some(1) -> 1\n  | Rect(1, 2) -> 2",
+       "let v =\n  match r with\n  | Some 1 -> 1\n  | Rect (1, 2) -> 2");
+      ("let k = f Some (1)", "let k = f Some (1)") ];
+  (* Through a module, the bracket keeps the payload inside it. *)
+  fmt_eq "through a module" "let a = Option.Some(1)" "let a = Option.Some (1)"
 
-(* A payload of bare names against the name keeps a bracket of its own.
-   `Boxed(tag;)` is the payload `tag`; written back as `Boxed(tag)`, it was
-   the field list, and at a narrow margin the next `wand f` laid it out as
-   one (#228). Found by test/fuzz. *)
-let test_a_bare_name_payload_against_the_name_keeps_its_bracket () =
-  fmt_eq "a name" "let a = Boxed(tag;)" "let a = Boxed((tag))";
-  fmt_eq "names in a tuple" "let a = Pair((x, y))" "let a = Pair((x, y))";
-  fmt_eq "settled" "let a = Boxed((tag))" "let a = Boxed((tag))";
-  fmt_eq "in a pattern" "let v =\n  match r with\n  | Some((x)) -> x\n  | _ -> 0"
-    "let v =\n  match r with\n  | Some((x)) -> x\n  | _ -> 0";
-  let src = "a_name_long_enough_that_the_payload_after_it_goes_past_the_margin_of_ninety_two_columns Boxed(tag;)" in
+(* A payload of bare names keeps a bracket of its own, since a bracket of
+   bare names is the form the declaration decides. `Boxed(tag;)` is the
+   payload `tag`; written back as `Boxed(tag)`, it was the field list, and
+   at a narrow margin the next `wand f` laid it out as one (#228). Found by
+   test/fuzz. *)
+let test_a_bare_name_payload_keeps_its_own_bracket () =
+  fmt_eq "a name" "let a = Boxed(tag;)" "let a = Boxed tag";
+  fmt_eq "names in a tuple" "let a = Pair((x, y))" "let a = Pair ((x, y))";
+  fmt_eq "names in a tuple, then more" "let a = W ((a, b)) c" "let a = W ((a, b)) c";
+  fmt_eq "the unit" "let a = W (())" "let a = W (())";
+  fmt_eq "through a module" "let a = m.W ((x))" "let a = m.W ((x))";
+  fmt_eq "in a pattern" "let v =\n  match r with\n  | Pair ((x, y)) -> x\n  | _ -> 0"
+    "let v =\n  match r with\n  | Pair ((x, y)) -> x\n  | _ -> 0";
+  let src = "a_name_long_enough_that_the_payload_after_it_goes_past_the_margin_of_ninety_two_columns Pair((x, y))" in
   let once = fmt src in
   Alcotest.(check string) "settles at the margin" once (fmt once)
 
 (* One name alone in a constructor's brackets is kept, since it can be the
-   field of that name (#115). *)
+   field of that name (#115). After a constructor known to be positional it
+   is the payload, and written as one (#231). *)
 let test_one_name_is_kept () =
   List.iter (fun src -> fmt_eq src src src)
     [ "let r = Run(a)";
-      "let f Run(a) = a";
-      "let v =\n  match r with\n  | Some(x) -> x\n  | None -> 0" ];
+      "let f Run(a) = a" ];
+  fmt_eq "a known payload" "let v =\n  match r with\n  | Some(x) -> x\n  | None -> 0"
+    "let v =\n  match r with\n  | Some x -> x\n  | None -> 0";
   (* A field list holds its fields against the name, so a parameter needs
      no second bracket round it. A positional payload does: `fn Wrap x` is
      two parameters. *)
@@ -778,21 +784,20 @@ let test_a_long_sum_breaks () =
   Alcotest.(check (result string string)) "runs the same"
     (Runner.run_string src) (Runner.run_string (fmt src))
 
-(* `Ok ()` and `Ok()` read alike, and each is given back as it was
-   written (#116). Written with its space, it is two words, so it takes
-   brackets where it is an argument. *)
+(* `Ok ()` and `Ok()` read alike (#116, #231). `Ok`, `Some` and `Error`
+   carry one value, so the empty bracket is the unit, written with its
+   space; every other is written against the name, `Stats()`. With its
+   space it is two words, so it takes brackets where it is an argument. *)
 let test_a_unit_payload_is_kept () =
+  fmt_eq "against the name" "let a = Ok()" "let a = Ok ()";
+  fmt_eq "an argument takes brackets" "let k = f Ok () x" "let k = f (Ok ()) x";
   List.iter (fun src -> fmt_eq src src src)
     [ "let a = Ok ()";
-      "let a = Ok()";
       "let s = Stats()";
       "let k = f (Ok ()) x";
       "let v =\n  match r with\n  | Ok () -> 1\n  | Error () -> 2";
       "let v =\n  match r with\n  | Some (Ok ()) -> 1\n  | _ -> 2";
-      "let v =\n  match r with\n  | Red() -> 1\n  | Green -> 2" ];
-  (* After a space, `()` is the unit, and a constructor's payload is kept
-     as written, as `f None (x)` is (#207). *)
-  fmt_eq "an argument is kept as written" "let k = f Ok () x" "let k = f Ok () x"
+      "let v =\n  match r with\n  | Red() -> 1\n  | Green -> 2" ]
 
 (* The lines under a backtick are the string's own content. A value given a
    line of its own moves them one line down the page, and the backtick left
@@ -2766,10 +2771,10 @@ let () =
       Alcotest.test_case "a wide interface wraps" `Quick test_a_wide_interface_wraps;
       Alcotest.test_case "a constructor and its bracket are kept" `Quick
         test_a_constructor_and_its_bracket_are_kept;
-      Alcotest.test_case "a payload against the name is kept" `Quick
-        test_a_payload_against_the_name_is_kept;
-      Alcotest.test_case "a bare name payload against the name keeps its bracket" `Quick
-        test_a_bare_name_payload_against_the_name_keeps_its_bracket;
+      Alcotest.test_case "a payload is written after a space" `Quick
+        test_a_payload_is_written_after_a_space;
+      Alcotest.test_case "a bare name payload keeps its own bracket" `Quick
+        test_a_bare_name_payload_keeps_its_own_bracket;
       Alcotest.test_case "one name is kept" `Quick test_one_name_is_kept;
       Alcotest.test_case "statements one per line stay flat" `Quick
         test_statements_one_per_line_stay_flat;

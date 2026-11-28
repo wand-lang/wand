@@ -278,7 +278,7 @@ let constr_bare_reading ~fields ~arity name ids : pat =
   let named_fields = List.exists (fun f -> f <> None) fields in
   if named_fields then
     match ids, fields with
-    | [i], [_] when not (List.mem (Some i) fields) -> PConstr (name, [PVar i])
+    | [i], [Some f] when f <> i -> PConstrNamed (name, [(f, PVar i)])
     | _ -> PConstrNamed (name, List.map (fun i -> (i, PVar i)) ids)
   else match ids with
     (* `Red()` is the constructor that carries nothing, which is what empty

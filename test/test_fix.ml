@@ -941,41 +941,45 @@ let test_constructor_brackets () =
   List.iter (fun (label, wrong, right) ->
     let (fixed, _) = fix (decls ^ wrong ^ "\n") in
     Alcotest.(check string) label (decls ^ right ^ "\n") fixed)
-    [ ("a payload", "let a = Wrap(1)", "let a = Wrap (1)");
-      ("a name", "let a = Wrap(v)", "let a = Wrap v");
-      ("Some", "let a = Some(v)", "let a = Some v");
-      ("a tuple payload", "let a = Pair(1, 2)", "let a = Pair (1, 2)");
-      ("two fields", "let a = Rect(1, v + 1)", "let a = Rect 1 (v + 1)");
+    [ ("two fields", "let a = Rect(1, v + 1)", "let a = Rect 1 (v + 1)");
       ("two fields, spaced", "let a = Rect (2, 3)", "let a = Rect 2 3");
-      ("the unit", "let a = Ok()", "let a = Ok ()");
       ("nothing", "let a = Red()", "let a = Red");
-      ("named fields after a space", "let a = Pod (name = \"a\")", "let a = Pod(name = \"a\")");
-      ("a pun after a space", "let a = Pod (name)", "let a = Pod(name)");
-      ("a pattern", "let f x = match x with | Wrap(n) -> n", "let f x = match x with | Wrap n -> n");
-      ("a tuple pattern", "let f x = match x with | Pair(p, q) -> p + q",
-       "let f x = match x with | Pair (p, q) -> p + q");
+      ("nothing, spaced", "let a = Red ()", "let a = Red");
       ("a pattern of two fields", "let f x = match x with | Rect(p, q) -> p + q",
        "let f x = match x with | Rect p q -> p + q");
-      ("a nested pattern", "let f x = match x with | Some(Wrap(z)) -> z | _ -> 0",
-       "let f x = match x with | Some (Wrap z) -> z | _ -> 0");
-      ("a named pattern after a space", "let f x = match x with | Pod (name = n) -> n",
-       "let f x = match x with | Pod(name = n) -> n");
-      ("a pun pattern after a space", "let f x = match x with | Pod (name) -> name",
-       "let f x = match x with | Pod(name) -> name") ]
+      ("a pattern of two fields, spaced", "let f x = match x with | Rect (p, q) -> p + q",
+       "let f x = match x with | Rect p q -> p + q") ];
+  (* The declaration decides what a bracket holds, with a space before it
+     or without one (#231), so these are not errors and there is nothing
+     to fix. *)
+  List.iter (fun (label, right) ->
+    let (fixed, _) = fix (decls ^ right ^ "\n") in
+    Alcotest.(check string) label (decls ^ right ^ "\n") fixed)
+    [ ("a payload", "let a = Wrap(1)");
+      ("a name", "let a = Wrap(v)");
+      ("Some", "let a = Some(v)");
+      ("a tuple payload", "let a = Pair(1, 2)");
+      ("the unit", "let a = Ok()");
+      ("named fields after a space", "let a = Pod (name = \"a\")");
+      ("a pun after a space", "let a = Pod (name)");
+      ("a pattern", "let f x = match x with | Wrap(n) -> n");
+      ("a tuple pattern", "let f x = match x with | Pair(p, q) -> p + q");
+      ("a nested pattern", "let f x = match x with | Some(Wrap(z)) -> z | _ -> 0");
+      ("a named pattern after a space", "let f x = match x with | Pod (name = n) -> n");
+      ("a pun pattern after a space", "let f x = match x with | Pod (name) -> name") ]
 
-(* A declaration says by its bracket which kind of field list it has, so
-   the parser refuses the wrong spacing, with the fix (#207). *)
+(* A declaration's bracket says itself which kind of field list it has, so
+   the space before it says nothing and nothing is fixed (#231). *)
 let test_declaration_brackets () =
-  List.iter (fun (label, wrong, right) ->
-    let (fixed, _) = fix (wrong ^ "\n") in
+  List.iter (fun (label, right) ->
+    let (fixed, _) = fix (right ^ "\n") in
     Alcotest.(check string) label (right ^ "\n") fixed)
-    [ ("named fields after a space", "type Pod (name: String)", "type Pod(name: String)");
-      ("after a parameter", "type Box 'a (item: 'a)", "type Box 'a(item: 'a)");
-      ("in a variant", "type N = Leaf (v: Int) | Branch (l: N, r: N)",
-       "type N = Leaf(v: Int) | Branch(l: N, r: N)");
-      ("a positional field against the name", "type W = Wrap(List Int)", "type W = Wrap (List Int)");
-      ("a tuple against the name", "type P = Pair(Int, Int)", "type P = Pair (Int, Int)");
-      ("the shorthand", "type S(Int, Int)", "type S (Int, Int)") ]
+    [ ("named fields after a space", "type Pod (name: String)");
+      ("after a parameter", "type Box 'a (item: 'a)");
+      ("in a variant", "type N = Leaf (v: Int) | Branch (l: N, r: N)");
+      ("a positional field against the name", "type W = Wrap(List Int)");
+      ("a tuple against the name", "type P = Pair(Int, Int)");
+      ("the shorthand", "type S(Int, Int)") ]
 
 (* `fun` and `when` were read silently; they are errors with the fix now,
    one word each (#212). *)

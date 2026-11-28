@@ -4395,129 +4395,37 @@ let main_text (l : Token.loc) =
   if l.Token.file <> "" then None
   else Lexer.source_text "" l.Token.offset l.Token.end_offset
 
-(* `Wrap(v)`, `Pair(a, b)`, `Ok()`, `None()`: bare names against a
-   constructor with no named fields. `l` is the extent from the name to the
-   closing bracket. *)
+(* `None()`: a bracket given to a constructor that carries nothing. With
+   names in it, `None(x)`, the construction reads as `None` applied to `x`,
+   and the application says what is wrong; empty, it says nothing, so this
+   does. `l` is the extent from the name to the closing bracket. Every other
+   bracket of bare names is read by the declaration, with a space before it
+   or without one (#231). *)
 let refuse_bare_bracket tenv (l : Token.loc option) written ids =
-  match ctor_shape tenv written with
-  | Named | Unknown_shape -> ()
-  | Positional arity ->
-    let want =
-      match arity, ids with
-      | 0, [] -> Some written
-      | 1, [] -> Some (written ^ " ()")
-      | 1, [i] -> Some (written ^ " " ^ i)
-      | 1, is -> Some (written ^ " (" ^ String.concat ", " is ^ ")")
-      | n, is when List.length is = n -> Some (written ^ " " ^ String.concat " " is)
-      | _ -> None
-    in
-    (* Only where the extent is the constructor and its bracket: a
-       qualified one is placed from its module's name. *)
-    (match l, want with
-     | Some l, Some w ->
-       (match main_text l with
-        | Some from_ when String.starts_with ~prefix:(written ^ "(") from_ ->
-          replace_fix l from_ w
-        | _ -> ())
-     | _ -> ());
-    let what =
-      if arity = 0 then Printf.sprintf "'%s' takes no arguments" written
-      else Printf.sprintf "'%s' has no named fields" written
-    in
-    raise (TypeError (match want with
-      | Some w ->
-        Printf.sprintf
-          "%s, so a bracket against its name is not a field list: write `%s`"
-          what w
-      | None ->
-        Printf.sprintf
-          "%s, so a bracket against its name is not a field list: give its \
-           %d argument%s after a space"
-          what arity (if arity = 1 then "" else "s")))
-
-(* The bracket that starts right at `stop`, the end of a constructor's name,
-   as an extent one character wide. *)
-let bracket_against (stop : Token.loc) =
-  match Lexer.source_text stop.Token.file stop.Token.end_offset (stop.Token.end_offset + 1) with
-  | Some "(" ->
-    Some { stop with Token.line = stop.Token.end_line; col = stop.Token.end_col;
-                     offset = stop.Token.end_offset;
-                     end_col = stop.Token.end_col + 1;
-                     end_offset = stop.Token.end_offset + 1 }
-  | _ -> None
-
-(* `Wrap(1)`, `Some(x)`: a payload against a positional constructor. The
-   fix puts the space in. *)
-let refuse_payload_against tenv (ctor : Token.loc) written =
-  match ctor_shape tenv written with
-  | Positional n when n >= 1 ->
-    (match bracket_against ctor with
-     | Some paren ->
-       let at = { ctor with Token.end_line = paren.Token.end_line;
-                            end_col = paren.Token.end_col;
-                            end_offset = paren.Token.end_offset } in
-       (match main_text at with
-        | Some from_ -> replace_fix at from_ (written ^ " (")
-        | None -> ());
-       raise (TypeErrorAt (ctor, Printf.sprintf
-         "'%s' has no named fields, so a bracket against its name is not a \
-          field list: put a space before the bracket, `%s (`"
-         written written))
-     | None -> ())
-  | _ -> ()
-
-(* Whether a bracket follows the constructor at `ctor` after a space. *)
-let spaced_bracket_after (ctor : Token.loc) =
-  match Hashtbl.find_opt Lexer.sources ctor.Token.file with
-  | None -> false
-  | Some src ->
-    let n = String.length src in
-    let i = ref ctor.Token.end_offset in
-    while !i < n && (src.[!i] = ' ' || src.[!i] = '\t') do incr i done;
-    !i > ctor.Token.end_offset && !i < n && src.[!i] = '('
-
-(* `Pod (name)`: a bracket after a space, given to a constructor with named
-   fields. Where the bracket holds only names, they are the fields' puns,
-   and the fix takes the space out. *)
-let spaced_fields_fix (ctor : Token.loc) =
-  if ctor.Token.file <> "" then ()
-  else
-    match Hashtbl.find_opt Lexer.sources "" with
+  let fix want =
+    match l with
+    | Some l ->
+      (match main_text l with
+       | Some from_ when String.starts_with ~prefix:written from_ ->
+         replace_fix l from_ want
+       | _ -> ())
     | None -> ()
-    | Some src ->
-      let n = String.length src in
-      let i = ref ctor.Token.end_offset in
-      while !i < n && (src.[!i] = ' ' || src.[!i] = '\t') do incr i done;
-      if !i > ctor.Token.end_offset && !i < n && src.[!i] = '(' then begin
-        let close = try Some (String.index_from src !i ')') with Not_found -> None in
-        let names_only =
-          match close with
-          | Some c ->
-            let inner = String.sub src (!i + 1) (c - !i - 1) in
-            inner <> ""
-            && String.for_all (fun ch ->
-                 ch = ',' || ch = ' ' || ch = '_' || ch = '\''
-                 || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
-                 || (ch >= '0' && ch <= '9')) inner
-          | None -> false
-        in
-        if names_only then begin
-          let line_of off =
-            let l = ref ctor.Token.end_line and c = ref ctor.Token.end_col in
-            for k = ctor.Token.end_offset to off - 1 do
-              if src.[k] = '\n' then (incr l; c := 1) else incr c
-            done;
-            (!l, !c)
-          in
-          let (el, ec) = line_of (!i + 1) in
-          let at = { ctor with Token.end_line = el; end_col = ec;
-                               end_offset = !i + 1 } in
-          let from_ = String.sub src ctor.Token.offset (!i + 1 - ctor.Token.offset) in
-          let name = String.sub src ctor.Token.offset
-              (ctor.Token.end_offset - ctor.Token.offset) in
-          replace_fix at from_ (name ^ "(")
-        end
-      end
+  in
+  match ctor_shape tenv written, ids with
+  | Positional 0, [] ->
+    fix written;
+    raise (TypeError (Printf.sprintf
+      "'%s' takes no arguments -- write `%s`, with nothing after it"
+      written written))
+  (* `Rect(p, q)` for `Rect Int Int`: a bracket is one argument, the tuple,
+     and the constructor takes two. *)
+  | Positional n, (_ :: _ :: _ as ids) when n = List.length ids ->
+    let want = written ^ " " ^ String.concat " " ids in
+    fix want;
+    raise (TypeError (Printf.sprintf
+      "'%s' takes %d arguments, so write `%s` rather than `%s(%s)`"
+      written n want written (String.concat ", " ids)))
+  | _ -> ()
 
 (* `Rect (1, 2)` and `Rect(1, 2)` for a constructor of two fields: the fix
    writes the elements one after the other, `Rect 1 2`, each in brackets
@@ -4689,23 +4597,6 @@ let rec infer_pat tenv (p : pat) t (env : env) : env =
          | _ -> None)
       | None -> None
     in
-    (match ctor, pats with
-     | Some c, _ :: _ ->
-       refuse_payload_against tenv c written;
-       (* `Circle (r)` and `Circle r` are one pattern: a payload after a
-          space. Only the first was refused, so `wand f`, which writes a
-          bracket around one name as the name, turned a file the checker
-          refused into one it took (#229). A constructor with named fields
-          takes them in a bracket against its name, and nothing else. *)
-       if ctor_shape tenv written = Named && bracket_against c = None then begin
-         if spaced_bracket_after c then spaced_fields_fix c;
-         raise (TypeErrorAt (c, Printf.sprintf
-           "'%s' has named fields, so they go in a bracket against its name: \
-            %s(field, ...). %s after a space is an argument"
-           written written
-           (if spaced_bracket_after c then "A bracket" else "A payload")))
-       end
-     | _ -> ());
     (* `Pod(name, _)`: a field list with a `_` in it. A field the list does
        not name is ignored already, so the `_` says nothing -- but it made
        the bracket a tuple, and the error was about how many arguments
@@ -4752,6 +4643,20 @@ let rec infer_pat tenv (p : pat) t (env : env) : env =
              out are ignored, so `_` is not needed there: write `%s`" to_))
         | _ -> ())
      | _ -> ());
+    (* `Circle r`, `Circle (r: Int)`, `Circle(1)`: a payload, given to a
+       constructor with named fields. A pattern names them: a bracket of
+       names, or of `field = pattern`. A space before the bracket changes
+       nothing (#231); before that, `Circle (r)` was refused and `Circle r`
+       was not, and `wand f` wrote the first as the second (#229). *)
+    if pats <> [] && ctor_shape tenv written = Named then begin
+      let msg = Printf.sprintf
+        "'%s' has named fields, so a pattern names them: %s(field, ...) or \
+         %s(field = pattern, ...). A payload is a positional argument"
+        written written written in
+      match ctor with
+      | Some c -> raise (TypeErrorAt (c, msg))
+      | None -> raise (TypeError msg)
+    end;
     let name = pat_ctor_name tenv (ctor_name_for tenv written) t in
     let ctor_env = tenv_to_ctor_env tenv in
     (match (match builtin_result_scheme name with
@@ -5505,10 +5410,8 @@ let rec infer tenv (env : env) (e : expr) : typ =
            | Some n when not (List.mem_assoc n ctor.defaults) -> Some n
            | _ -> None) ctor.fields
        in
-       (match !cur_loc with Some l -> spaced_fields_fix l | None -> ());
        raise (TypeError (Printf.sprintf
-         "constructor '%s' has named fields; construct it as %s(%s), with \
-          the bracket against the name"
+         "constructor '%s' has named fields; construct it as %s(%s)"
          name name
          (String.concat ", " (List.map (fun n -> n ^ " = ...") names))))
      | _ -> ());
@@ -6924,11 +6827,6 @@ and check_app_shape ?(more = false) tenv (env : env) f x =
      | Var name, Glob g when not (List.mem_assoc name env) ->
        raise (TypeError (Printf.sprintf
          "'%s%s' should be written as './%s%s'" name g name g))
-     | _ -> ());
-    (* `Wrap(1)`: a payload against a positional constructor (#207). *)
-    (match f with
-     | Located (lc, Constr name) | Qualified (_, Located (lc, Constr name)) ->
-       refuse_payload_against tenv lc name
      | _ -> ())
 
 (* An application with a lambda written before another argument.

@@ -39,39 +39,6 @@ let refuse_earlier_spelling (at : Token.loc) ~earlier ~current what =
     fail_with_fix at msg (Diag.ReplaceAt { at; from_ = earlier; to_ = current })
   | _ -> ()
 
-(* A field list after a space: `Pod (name = "a")`. A bracket against a
-   constructor's name is its field list, and one after a space is an
-   ordinary argument (#207), so the space is the one thing wrong, and the
-   fix takes it out. *)
-let refuse_spaced_fields (ctor : Token.loc) (paren : Token.loc) name =
-  let at = { ctor with Token.end_line = paren.Token.end_line;
-                       end_col = paren.Token.end_col;
-                       end_offset = paren.Token.end_offset } in
-  let msg = Printf.sprintf
-    "a field list goes against the constructor's name, with no space: \
-     write `%s(`. A bracket after a space is an argument" name in
-  match Lexer.source_text ctor.Token.file at.Token.offset at.Token.end_offset with
-  | Some from_ -> fail_with_fix at msg (Diag.ReplaceAt { at; from_; to_ = name ^ "(" })
-  | None -> fail_at at msg
-
-(* `type W = Wrap(List Int)`: a positional field against the name. In a
-   declaration the bracket says itself which it is, so the parser refuses
-   it, and the fix puts the space in (#207). `before` is the token the
-   bracket is against: the constructor, or a type's last parameter. *)
-let refuse_touching_payload (before : Token.loc) (paren : Token.loc) =
-  let at = { before with Token.end_line = paren.Token.end_line;
-                         end_col = paren.Token.end_col;
-                         end_offset = paren.Token.end_offset } in
-  let word =
-    Option.value ~default:""
-      (Lexer.source_text before.Token.file before.Token.offset before.Token.end_offset) in
-  let msg = Printf.sprintf
-    "a positional field goes after a space: write `%s (`. A bracket against \
-     the name is a list of named fields, as in `%s(name: String)`" word word in
-  match Lexer.source_text before.Token.file at.Token.offset at.Token.end_offset with
-  | Some from_ -> fail_with_fix at msg (Diag.ReplaceAt { at; from_; to_ = word ^ " (" })
-  | None -> fail_at at msg
-
 (* The name a bare import binds: a standard library module's own, or the
    last segment of a path or URL, without `.wand` and with each `-` made a
    `_`. None when that is still not a name. *)
@@ -1296,15 +1263,19 @@ and type_qualified_pat_ s base =
         "expected a constructor after '%s.', got %a" base Token.pp t)
   end else pconstr_body_ s base
 
-and pconstr_body_ s name =
-  (* A bracket against the name is a field list; one after a space is an
-     ordinary argument (#207). *)
-  let ctor_loc = last_loc s in
-  let touching =
-    peek s = Token.LParen && (peek_loc s).Token.offset = ctor_loc.Token.end_offset in
-  let fields_ahead = peek_named_pat_args s || peek_keyword_pun s in
-  if fields_ahead && not touching then refuse_spaced_fields ctor_loc (peek_loc s) name
-  else if fields_ahead then begin
+and pconstr_body_ ?(atom = false) s name =
+  (* The bracket after a constructor is read the same with a space before it
+     and without one (#231). What is inside says which it is: `x = p` names
+     a field, bare names are the form the declaration decides, and anything
+     else is a positional payload. The space used to decide, and the parser
+     cannot see a declaration, so `wand f` had to keep each space as it was
+     written, and changed what a file meant each time it did not.
+
+     `atom` is a constructor in an argument or a parameter, where the bracket
+     is its own only against its name; see `pat_atom_`. There a bracket is
+     the whole payload, and the next atom belongs to whatever holds this one:
+     `Pair Wrap(a) b` gives `Pair` two arguments. *)
+  if peek s = Token.LParen && (peek_named_pat_args s || peek_keyword_pun s) then begin
     ignore (advance s); (* consume LParen *)
     let fields = ref [] in
     if peek s <> Token.RParen then begin
@@ -1322,25 +1293,13 @@ and pconstr_body_ s name =
     end;
     expect s Token.RParen;
     PConstrNamed (name, !fields)
-  end else if touching && peek_bare_args s then begin
-    ignore (advance s); (* consume LParen *)
-    let ids = ref [expect_ident s] in
-    while peek s = Token.Comma do
-      ignore (advance s); ids := !ids @ [expect_ident s]
-    done;
-    expect s Token.RParen;
-    PConstrBare (name, !ids)
-  end else if peek s = Token.LParen then begin
-    let spaced = not touching in
-    ignore (advance s); (* consume LParen *)
-    (* A bracket with a space before it and more arguments after it is the
-       first of several: `Rect (Circle r) h`. Read as the whole payload, it
-       left `h` over, and "expected ->" was all the pattern got, so a
-       constructor whose first argument needed brackets could not be
-       matched. `wand f` writes such an argument in brackets, so the same
-       file came back unparsable. Found by test/fuzz (#204). *)
+  end else begin
+    (* A bracket followed by more arguments is the first of several:
+       `Rect (Circle r) h`, `Rect (w) h`. Several arguments are positional,
+       so only a constructor without named fields can take them, and the
+       bracket is the first one whatever it holds (#204). *)
     let more_args first =
-      if spaced && is_pat_atom_start (peek s) then begin
+      if (not atom) && is_pat_atom_start (peek s) then begin
         let args = ref [first] in
         while is_pat_atom_start (peek s) do
           args := !args @ [pat_atom_ s]
@@ -1348,51 +1307,68 @@ and pconstr_body_ s name =
         PConstr (name, !args)
       end else PConstr (name, [first])
     in
-    (* Empty parentheses read the way they do in a construction: a pattern
-       naming no fields where the constructor has them, the constructor
-       that carries nothing where it does not. *)
-    if peek s = Token.RParen then begin
-      ignore (advance s);
-      if spaced then more_args Unit else PConstrBare (name, [])
-    end else begin
-      (* A payload carries a type the same way anything else does:
-         `Ok (v: Pod)`. This branch used to read `(` as the start of an
-         argument list and nothing else, so the one place a pattern could
-         not be annotated was the one where a decoder's result lands.
-
-         The `:` is a type only when a type follows it, which is the same
-         single-token test the grouped pattern uses -- so `Ok (x : xs)`
-         still meets the message written for it. *)
-      let pat_item () =
-        let p = or_pat_ s in
-        if peek s = Token.Colon
-              && (is_type_atom_start (peek2 s) || qualified_type_after_colon s) then begin
-          ignore (advance s);
-          PAnnot (p, parse_type_expr s)
-        end else if peek s = Token.Colon then
-          fail_cons_colon s
-            "a cons pattern is written in square brackets: \
-             [x :: xs] -- a single ':' gives a name a type"
-        else p
-      in
-      let pats = ref [pat_item ()] in
+    if peek s = Token.LParen && peek_bare_args s then begin
+      ignore (advance s); (* consume LParen *)
+      let ids = ref [expect_ident s] in
       while peek s = Token.Comma do
-        ignore (advance s); pats := !pats @ [pat_item ()]
+        ignore (advance s); ids := !ids @ [expect_ident s]
       done;
       expect s Token.RParen;
-      (* Parentheses group a tuple; several arguments are written by
-         juxtaposition. Mirrors the expression side. *)
-      match !pats with
-      | (_ :: _ :: _ as ps) -> more_args (PTuple ps)
-      | [p] -> more_args p
-      | [] -> PConstr (name, [])
+      if (not atom) && is_pat_atom_start (peek s) then
+        more_args (match !ids with
+                   | [i] -> PVar i
+                   | is -> PTuple (List.map (fun i -> (PVar i : pat)) is))
+      else PConstrBare (name, !ids)
+    end else if peek s = Token.LParen then begin
+      ignore (advance s); (* consume LParen *)
+      (* Empty parentheses read the way they do in a construction: a pattern
+         naming no fields where the constructor has them, the unit where it
+         carries one value, and the constructor that carries nothing where
+         it carries none. *)
+      if peek s = Token.RParen then begin
+        ignore (advance s);
+        if (not atom) && is_pat_atom_start (peek s) then more_args Unit
+        else PConstrBare (name, [])
+      end else begin
+        (* A payload carries a type the same way anything else does:
+           `Ok (v: Pod)`. This branch used to read `(` as the start of an
+           argument list and nothing else, so the one place a pattern could
+           not be annotated was the one where a decoder's result lands.
+
+           The `:` is a type only when a type follows it, which is the same
+           single-token test the grouped pattern uses -- so `Ok (x : xs)`
+           still meets the message written for it. *)
+        let pat_item () =
+          let p = or_pat_ s in
+          if peek s = Token.Colon
+                && (is_type_atom_start (peek2 s) || qualified_type_after_colon s) then begin
+            ignore (advance s);
+            PAnnot (p, parse_type_expr s)
+          end else if peek s = Token.Colon then
+            fail_cons_colon s
+              "a cons pattern is written in square brackets: \
+               [x :: xs] -- a single ':' gives a name a type"
+          else p
+        in
+        let pats = ref [pat_item ()] in
+        while peek s = Token.Comma do
+          ignore (advance s); pats := !pats @ [pat_item ()]
+        done;
+        expect s Token.RParen;
+        (* Parentheses group a tuple; several arguments are written by
+           juxtaposition. Mirrors the expression side. *)
+        match !pats with
+        | (_ :: _ :: _ as ps) -> more_args (PTuple ps)
+        | [p] -> more_args p
+        | [] -> PConstr (name, [])
+      end
+    end else begin
+      let args = ref [] in
+      while is_pat_atom_start (peek s) do
+        args := !args @ [pat_atom_ s]
+      done;
+      PConstr (name, !args)
     end
-  end else begin
-    let args = ref [] in
-    while is_pat_atom_start (peek s) do
-      args := !args @ [pat_atom_ s]
-    done;
-    PConstr (name, !args)
   end
 
 and pat_atom_ s =
@@ -1424,7 +1400,7 @@ and pat_atom_ s =
     let ctor_end = (last_loc s).Token.end_offset in
     let body =
       if peek s = Token.LParen && (peek_loc s).Token.offset = ctor_end
-      then pconstr_body_ s c
+      then pconstr_body_ ~atom:true s c
       else PConstr (c, [])
     in
     let inner = match base with Some t -> PQualified (t, body) | None -> body in
@@ -1440,7 +1416,7 @@ and pat_atom_ s =
        arguments for `Entry` (#191). With a space, `fn None (x) -> ...`
        stays two parameters, as it was. *)
     if peek s = Token.LParen && (peek_loc s).Token.offset = at.Token.end_offset then
-      (match pconstr_body_ s name with
+      (match pconstr_body_ ~atom:true s name with
        | PConstr (_, []) as p -> p
        | p -> PLocated (span_to_here s at, p))
     else PConstr (name, [])
@@ -1867,15 +1843,13 @@ and constr_body_ s name =
      All three shapes below need it, and all three want the same `(`, so the
      question is asked once. *)
   let takes_a_bracket = peek s = Token.LParen && not (newline_breaks_expr s) in
-  (* A bracket against the name is a field list; one after a space is an
-     ordinary argument (#207). *)
-  let touching =
-    takes_a_bracket && (peek_loc s).Token.offset = ctor_loc.Token.end_offset in
+  (* The bracket reads the same with a space before it and without one
+     (#231): what is inside says whether it is a field list, the bare form
+     the declaration decides, or a payload. See `pconstr_body_`. *)
   let fields_ahead =
     takes_a_bracket
     && (peek_named_args s || peek_keyword_pun s || peek_puns_then_named s) in
-  if fields_ahead && not touching then refuse_spaced_fields ctor_loc (peek_loc s) name
-  else if fields_ahead then begin
+  if fields_ahead then begin
     ignore (advance s); (* consume LParen *)
     let fields = ref [] in
     if peek s <> Token.RParen then begin
@@ -1894,7 +1868,7 @@ and constr_body_ s name =
     end;
     expect s Token.RParen;
     ConstrApp (name, !fields, s.net_allow)
-  end else if touching && peek_bare_args s then begin
+  end else if takes_a_bracket && peek_bare_args s then begin
     ignore (advance s); (* consume LParen *)
     let ids = ref [expect_ident s] in
     while peek s = Token.Comma do
@@ -1907,12 +1881,11 @@ and constr_body_ s name =
   end else if takes_a_bracket then begin
     let bracket_loc = peek_loc s in
     ignore (advance s); (* consume LParen *)
-    (* `Ok ()` after a space is `Ok` given the unit; `Stats()` against the
-       name is a field list naming no fields (#207). *)
+    (* `Ok ()` is `Ok` given the unit, and `Stats()` is a field list naming
+       no fields. Which one is the declaration's to say. *)
     if peek s = Token.RParen then begin
       ignore (advance s);
-      if touching then Located (span_to_here s ctor_loc, ConstrBare (name, []))
-      else App (constr, Unit)
+      Located (span_to_here s ctor_loc, ConstrBare (name, []))
     end
     else if peek s = Token.Let then begin
       (* `Ctor (let x = 1; f x)` -- a block, as it is after any other `(`.
@@ -1939,8 +1912,6 @@ and constr_body_ s name =
         expect s Token.RParen;
         App (constr, e)
       end
-      else if peek_field_after_comma s && not touching then
-        refuse_spaced_fields ctor_loc bracket_loc name
       else if peek_field_after_comma s then begin
         (* `T(r, b = 3)`: everything not named comes from `r`. *)
         let fields = ref [] in
@@ -3029,11 +3000,9 @@ let parse_type_def s =
            'A(n: Int = 3)'";
       (!fields, [], [])
     | Token.LParen when not (newline_breaks_expr s) ->
-      (* The bracket against the name is a list of named fields, and one
-         after a space is a positional field (#207). `before` is the
-         constructor's name, or a type's last parameter. *)
-      let before = last_loc s and paren = peek_loc s in
-      let touching = paren.Token.offset = before.Token.end_offset in
+      (* What the bracket holds says what it is: `name: T` a list of named
+         fields, anything else a positional field. The space before it says
+         nothing (#231). *)
       let saved = mark s in
       ignore (advance s);
       (match peek s with
@@ -3042,13 +3011,6 @@ let parse_type_def s =
                     || (match peek2 s with
                         | Token.String _ -> peek3 s = Token.Colon
                         | _ -> false)) ->
-         if not touching then begin
-           let word =
-             Option.value ~default:""
-               (Lexer.source_text before.Token.file before.Token.offset
-                  before.Token.end_offset) in
-           refuse_spaced_fields before paren word
-         end;
          let parse_named () =
            let fname = expect_field_name s in
            (* `port "Port": Int`: the key the field has in a document. *)
@@ -3088,7 +3050,6 @@ let parse_type_def s =
           List.filter_map (fun (_, _, k) -> k) named)
        | _ ->
          rewind s saved;
-         if touching then refuse_touching_payload before paren;
          (* A field in brackets can come first, with more after it:
             `Rect (List Int) Int`. Read as the whole payload, it left `Int`
             over, and the declaration ended there. The reference has always

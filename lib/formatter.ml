@@ -381,41 +381,13 @@ let map_key ?(upper_is_bare = false) k =
   in
   if plain then k else "\"" ^ escape_string_body k ^ "\""
 
-(* Whether `written` stands at `offset` with a bracket against it: `Some(1)`,
-   `Wrap(f x)`. A bracket against a constructor's name is a field list (#207),
-   and a positional payload in one is a type error the checker reads from
-   the text. The parse is the one a space gives, so the formatter has to ask
-   the text as well. Written with the space, `Error("")` came back as
-   `Error ""`: a file the checker refused came back as one it took. Found by
-   test/fuzz (#219).
-
-   The text is the formatter's own copy, `source`, and not the lexer's.
-   The lexer keeps the last text it was given from its start, and the
-   formatter lexes its own renderings to ask what they hold, so by the time
-   a later item is laid out the lexer's copy can be a rendering. *)
-let source = ref ""
-
-let against_name offset written =
-  let src = !source in
-  let stop = offset + String.length written in
-  offset >= 0 && stop < String.length src
-  && String.sub src offset (String.length written) = written
-  && src.[stop] = '('
-
-(* The same question of an expression's constructor, by its own extent. *)
-let ctor_against f =
-  match f with
-  | Located (l, Constr c) -> against_name l.Token.offset c
-  | _ -> false
-
-(* Whether a payload kept against the name would come back as a field list
-   once its own bracket is gone. `W(x;)` and `W((x))` are the payload `x`,
-   and `W(x)` is the field `x`, or the bare form whose reading the
-   declaration decides; a bracket of bare names is that form (#207). So a
-   payload of nothing but names keeps a bracket of its own: written as
-   `W(x)`, the file the checker refused came back as one it took, and the
-   next `wand f` laid it out as the field list it now was. Found by
-   test/fuzz (#228). *)
+(* Whether a bracket after a constructor would read back as the bare form.
+   A bracket of bare names after a constructor is the form the declaration
+   decides, `W(a, b)`, with a space before it or without one (#231), and so
+   is an empty one, `W ()`. A payload of that shape, `App (W, Tuple [a; b])`
+   or `App (W, Unit)`, keeps a bracket of its own, `W ((a, b))`: written as
+   `W (a, b)`, a file the checker refused would come back as one it took.
+   Found by test/fuzz (#228). *)
 let rec names_only_expr e = match e with
   | Located (_, e) -> names_only_expr e
   | Var _ -> true
@@ -427,6 +399,62 @@ let rec names_only_pat p = match p with
   | PVar _ -> true
   | PTuple ps -> List.for_all names_only_pat ps
   | _ -> false
+
+(* A payload that a bracket would turn into the bare form; see above. One
+   name alone is not, because it needs no bracket: `W x`. *)
+let bare_shaped_expr e = match strip_located e with
+  | Unit -> true
+  | Tuple _ as t -> names_only_expr t
+  | _ -> false
+
+let bare_shaped_pat p = match strip_pat p with
+  | Unit -> true
+  | PTuple _ as t -> names_only_pat t
+  | _ -> false
+
+(* The constructors known to carry a positional payload: `Ok`, `Some` and
+   `Error`, and those this file declares without named fields. A bracket of
+   bare names after one of them is its payload, so it is written as a
+   payload is: `Some x`, `Span (a, b)`, `Ok ()`. Any other is written
+   against the name, `Pod(name, tries)`, `Stats()`, since it may be a field
+   list. The bare form reads the same either way (#231), so for two names or
+   none this decides only how it looks; one name is written `Some x` only
+   where the constructor is known. Filled by `format_source`. *)
+let positional_ctors : (string, unit) Hashtbl.t = Hashtbl.create 16
+let named_ctors : (string, unit) Hashtbl.t = Hashtbl.create 16
+
+let note_ctors (prog : program) =
+  Hashtbl.reset positional_ctors;
+  Hashtbl.reset named_ctors;
+  List.iter (fun c -> Hashtbl.replace positional_ctors c ()) ["Ok"; "Some"; "Error"];
+  List.iter (function
+    | TLType (Variants (_, _, ctors), _) ->
+      List.iter (fun (c : ctor_def) ->
+        if List.exists (fun (f, _) -> f <> None) c.fields then
+          Hashtbl.replace named_ctors c.name ()
+        else if c.fields <> [] then Hashtbl.replace positional_ctors c.name ())
+        ctors
+    | _ -> ()) prog.items
+
+let positional_ctor c =
+  Hashtbl.mem positional_ctors c && not (Hashtbl.mem named_ctors c)
+
+(* How a bare form is written: against the name, or as the payload it is. *)
+let bare_as_payload c ids =
+  if not (positional_ctor c) then None
+  else match ids with
+    | [] -> Some (c ^ " ()")
+    | [i] -> Some (c ^ " " ^ i)
+    | ids -> Some (c ^ " (" ^ String.concat ", " ids ^ ")")
+
+let emit_bare c ids =
+  match bare_as_payload c ids with
+  | Some s -> s
+  | None -> c ^ "(" ^ String.concat ", " ids ^ ")"
+
+(* Through a module, the declaration is that module's, so the bare form is
+   written as it reads, against the name. *)
+let emit_bare_touching c ids = c ^ "(" ^ String.concat ", " ids ^ ")"
 
 let rec emit_pat (p : pat) : string = match p with
   | Int n      -> string_of_int n
@@ -443,11 +471,10 @@ let rec emit_pat (p : pat) : string = match p with
   | PList ps   -> "[" ^ String.concat ", " (List.map emit_pat ps) ^ "]"
   | PCons (h, t) -> emit_cons_chain h t
   | PConstr (c, []) -> c
-  (* A parenthesised list of arguments is printed against the constructor,
-     with no space, as a field list is. The declaration tells the two apart,
-     not the spelling. `Pod(name, restarts)` is a field list where `Pod`
-     names its fields, and a tuple payload where it does not. Both are
-     printed alike, so the space cannot look like the thing that decides. *)
+  (* One payload that a bracket would make the bare form keeps a bracket of
+     its own, `W ((a, b))`; see `bare_shaped_expr`. With more arguments after
+     it, the bracket is the first of several, which reads back as it is. *)
+  | PConstr (c, [p]) when bare_shaped_pat p -> c ^ " (" ^ emit_pat p ^ ")"
   | PConstr (c, [PTuple (_ :: _ :: _ as ps)]) ->
     c ^ " (" ^ String.concat ", " (List.map emit_pat ps) ^ ")"
   | PConstr (c, ps) -> c ^ " " ^ String.concat " " (List.map emit_pat_atom ps)
@@ -469,14 +496,11 @@ let rec emit_pat (p : pat) : string = match p with
       | _ -> List.map entry kvs
     in
     c ^ "(" ^ String.concat ", " entries ^ ")"
-  | PConstrBare (c, ids) -> c ^ "(" ^ String.concat ", " ids ^ ")"
-  | PQualified (m, p) -> m ^ "." ^ emit_pat p
-  (* Kept against the name, as written; see `against_name`. *)
-  | PLocated (l, PConstr (c, (_ :: _ as ps))) when against_name l.Token.offset c ->
-    c ^ against_pat_payload ps
-  | PLocated (l, PQualified (m, PConstr (c, (_ :: _ as ps))))
-    when against_name (l.Token.offset + String.length m + 1) c ->
-    m ^ "." ^ c ^ against_pat_payload ps
+  | PConstrBare (c, ids) -> emit_bare c ids
+  | PQualified (m, p) ->
+    (match strip_pat p with
+     | PConstrBare (c, ids) -> m ^ "." ^ emit_bare_touching c ids
+     | _ -> m ^ "." ^ emit_pat p)
   | PLocated (_, p) | PCtor (_, p, _) -> emit_pat p
   | PMap kvs ->
     (* Punned whenever the key already names its variable; a quoted key has
@@ -505,16 +529,10 @@ let rec emit_pat (p : pat) : string = match p with
    field list does not, because its bracket stands against the name (#207)
    and holds the fields with it: `fn Pod(name) -> name`, `let f Pod(a = x)
    = x`. *)
-(* `Rect(1, v)`, kept against the name; see `against_name`. *)
-and against_pat_payload ps =
-  if names_only_pat (PTuple ps) && ps <> [] then
-    "((" ^ String.concat ", " (List.map emit_pat (untuple ps)) ^ "))"
-  else "(" ^ String.concat ", " (List.map emit_pat (untuple ps)) ^ ")"
-
-and untuple ps = match ps with [PTuple qs] -> qs | ps -> ps
-
 and emit_pat_atom (p : pat) : string = match strip_pat p with
   | PConstr (_, _ :: _) | PQualified _ -> "(" ^ emit_pat p ^ ")"
+  (* `Ok ()` as an argument would be two: `Ok`, and the unit. *)
+  | PConstrBare (c, ids) when bare_as_payload c ids <> None -> "(" ^ emit_pat p ^ ")"
   | _ -> emit_pat p
 
 (* The pattern a *top-level* `let` binds. At the top of a file an
@@ -1018,9 +1036,17 @@ let bracket_holds_all s =
            else (match tl with [] | [(Token.EOF, _)] -> true | _ -> false)
          | _ -> go depth tl)
     in
-    (* `()` after a space is the unit, as `(())` is (#207). *)
+    (* `()` and a bracket of bare names are the bare form after a
+       constructor, with a space or without one (#231), so they are not the
+       payload they would be anywhere else. *)
+    let rec bare = function
+      | (Token.Ident _, _) :: (Token.Comma, _) :: tl -> bare tl
+      | (Token.Ident _, _) :: (Token.RParen, _) :: ([] | [(Token.EOF, _)]) -> true
+      | _ -> false
+    in
     (match rest with
-     | (Token.RParen, _) :: _ -> true
+     | (Token.RParen, _) :: _ -> false
+     | _ when bare rest -> false
      | _ -> go 0 rest)
   | _ -> false
 
@@ -1375,12 +1401,22 @@ and emit_arg ?(followed = false) indent e =
      are never added here; see `Ast.is_constr_payload`. The payload keeps
      its own, which are what make it the constructor's.
 
-     Bare names after a space are a payload too: only a bracket against
-     the name is a field list (#207). *)
-  | App (f, arg) when ctor_against f -> emit_against indent f arg
-  | App (f, arg) when Ast.is_constr_payload e ->
+     One name is left to the brackets round the whole, `f (None x)`: in a
+     bracket of its own it would read back as the bare form, `None(x)`,
+     which the declaration decides (#231). *)
+  (* `Ok ()` and `Some x` as an argument read as two words, so they take
+     brackets: `f (Ok ()) x`. `Some (a, b)` holds its bracket already, as
+     `f Some (1, 2)` does. *)
+  | _ when (match strip_located e with
+             | ConstrBare (c, ([] | [_] as ids)) -> bare_as_payload c ids <> None
+             | _ -> false) ->
+    bracket (emit_expr indent e)
+  | App (f, arg) when Ast.is_constr_payload e
+                      && not (match strip_located arg with Var _ -> true | _ -> false) ->
     let payload = match strip_located arg with
-      | Tuple _ | Unit -> emit_expr indent arg
+      | _ when bare_shaped_expr arg ->
+        Doc.text "(" ^^ emit_expr indent arg ^^ Doc.text ")"
+      | Tuple _ -> emit_expr indent arg
       | _ -> Doc.text "(" ^^ emit_expr indent arg ^^ Doc.text ")"
     in
     emit_expr indent f ^^ Doc.text " " ^^ payload
@@ -1409,7 +1445,6 @@ and emit_expr_inner ?col ?(stmt = false) indent e =
   | Constr x   -> Doc.text x
   | EnvVar x   -> Doc.text ("$" ^ x)
   | Hole       -> Doc.text "?"
-  | App (f, arg) when ctor_against f -> emit_against indent f arg
   | App _      -> emit_app ~col indent e
   | Fn (ps, body) ->
     (* The body is written after `fn params -> `, so that is where it
@@ -1478,6 +1513,8 @@ and emit_expr_inner ?col ?(stmt = false) indent e =
      lines to the left of the item itself. *)
   | Tuple es -> emit_sequence ~col indent "(" ")" (List.map (emit_expr (indent + 2)) es)
   | List es  -> emit_list ~col indent es
+  | ConstrBare (name, ids) when bare_as_payload name ids <> None ->
+    Doc.text (emit_bare name ids)
   | ConstrBare (name, ids) ->
     let oneline = Doc.text (name ^ "(" ^ String.concat ", " ids ^ ")") in
     if ids = [] || fits col oneline then oneline
@@ -1498,11 +1535,11 @@ and emit_expr_inner ?col ?(stmt = false) indent e =
        the bracket after it, and the formatter did not settle. Found by
        test/fuzz. *)
     (match strip_located e with
-     | App (f, arg) when ctor_against f -> Doc.text (m ^ ".") ^^ emit_against indent f arg
      | App (f, arg) when (match strip_located f with Constr _ -> true | _ -> false) ->
-       (* After a space: a bracket against the name is a field list, and
-          this constructor's payload is not one (#207). *)
        let payload = match strip_located arg with
+         (* A bracket of bare names is the bare form, so a payload of names
+            keeps a second one: `m.W ((x))`; see `bare_shaped_expr`. *)
+         | _ when names_only_expr arg -> Doc.text "(" ^^ emit_expr indent arg ^^ Doc.text ")"
          (* The tuple's own brackets serve as the constructor's, as in
             `M (a, b)`. *)
          | Tuple es -> Doc.concat (Doc.text ", ") (List.map (emit_expr indent) es)
@@ -1510,6 +1547,7 @@ and emit_expr_inner ?col ?(stmt = false) indent e =
        in
        Doc.text (m ^ ".") ^^ emit_expr indent f
        ^^ Doc.text " (" ^^ payload ^^ Doc.text ")"
+     | ConstrBare (c, ids) -> Doc.text (m ^ "." ^ emit_bare_touching c ids)
      (* What follows the module starts after its name and the dot, and it
         is measured from there. Measured from the indent, a construction
         `core.Pod(...)` after `template = ` took a line of its own width
@@ -1772,11 +1810,19 @@ and emit_app ?col indent e =
      bracket and the guard is owed nothing. Found by test/fuzz twice: as
      the instability, then as this. *)
   let rec flatten e = match strip_located e with
-    | App (f, _) as a when ctor_against f -> (a, [])
     | App (f, x) -> let (h, args) = flatten f in (h, args @ [x])
     | other -> (other, [])
   in
   let (head, args) = flatten e in
+  (* A constructor's first argument that a bracket would make the bare form
+     keeps a second bracket: `W ((a, b))`, `W (())`. See `bare_shaped_expr`. *)
+  let ctor_head = match strip_located head with Constr _ | GlobalCtor _ -> true | _ -> false in
+  let first_bare = ctor_head && (match args with a :: _ -> bare_shaped_expr a | [] -> false) in
+  let emit_args ?(followed = fun _ -> false) ind args =
+    List.mapi (fun i a ->
+      if i = 0 && first_bare then bracket (emit_expr ind a)
+      else emit_arg ~followed:(followed i) ind a) args
+  in
   if args = [] then emit_expr indent head
   else
     (* The head travels with the arguments: guarding one of them can put a
@@ -1788,8 +1834,7 @@ and emit_app ?col indent e =
     let spine ?(following = Doc.empty) ?(inline = false) ind =
       let n = List.length args in
       guard_spine head (emit_atom indent head) args
-        (List.mapi (fun i a -> emit_arg ~followed:(inline && i < n - 1) ind a)
-           args) following
+        (emit_args ~followed:(fun i -> inline && i < n - 1) ind args) following
     in
     (* Asked at an unbounded margin, where nothing can choose to wrap. This
        is the one shape the cache cannot help on its own: the two questions
@@ -1816,7 +1861,7 @@ and emit_app ?col indent e =
             let prefix =
               Doc.concat (Doc.text " ")
                 (guard_spine head (emit_atom indent head) before
-                   (List.map (emit_arg ~followed:true indent) before)
+                   (emit_args ~followed:(fun _ -> true) indent before)
                    a_whole_bracket_follows)
             in
             let head_s = prefix ^^ Doc.text (" (" ^ emit_fn_head ps) in
@@ -1835,12 +1880,13 @@ and emit_app ?col indent e =
              a line on the bracket alone and push every item two columns
              further in, and would leave the call's first line closed, which
              costs it a pair of parentheses on top. *)
-          | last_v when opens_a_bracket last_v || is_constr_call last_v ->
+          | last_v when (opens_a_bracket last_v || is_constr_call last_v)
+                        && not (before = [] && first_bare) ->
             let tail = emit_expr ~col:0 indent last_v in
             let prefix =
               Doc.concat (Doc.text " ")
                 (guard_spine head (emit_atom indent head) before
-                   (List.map (emit_arg ~followed:true indent) before) tail)
+                   (emit_args ~followed:(fun _ -> true) indent before) tail)
             in
             prefix ^^ Doc.text " "
             ^^ emit_expr ~col:(column_after col prefix + 1) indent last_v
@@ -1854,20 +1900,6 @@ and emit_app ?col indent e =
                head_s ^^ Doc.text "\n" ^^ inner ^^ Doc.concat (Doc.text "\n" ^^ inner) rest
              | [] -> oneline))
        | _, None -> oneline)
-
-(* `Some(1)`: a payload against the constructor's name, kept there; see
-   `against_name`. *)
-and emit_against indent f arg =
-  let payload = match strip_located arg with
-    | Tuple es -> Doc.concat (Doc.text ", ") (List.map (emit_expr indent) es)
-    | _ -> emit_expr indent arg
-  in
-  (* A payload of bare names keeps a bracket of its own; see
-     `names_only_expr`. *)
-  let payload =
-    if names_only_expr arg then Doc.text "(" ^^ payload ^^ Doc.text ")" else payload
-  in
-  emit_expr indent f ^^ Doc.text "(" ^^ payload ^^ Doc.text ")"
 
 (* What follows the `$`, brackets and all: the literal text spelled tight
    against the bracket, or the expression spelled a space away from it. *)
@@ -3442,9 +3474,9 @@ let format_source src =
   (* Emptied first, so the layout of a command is the one this file gave
      it and never one left by a file lexed before. *)
   Hashtbl.reset Lexer.continuations;
-  source := src;
   let tokens = Lexer.tokenize src in
   let (prog, item_locs) = Parser.parse_program_with_locs tokens in
+  note_ctors prog;
   let comments = all_comments src tokens in
   let items = item_pieces src prog item_locs comments in
   (* Every item that held an interior comment, verbatim or not: in both

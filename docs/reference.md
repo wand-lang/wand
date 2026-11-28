@@ -4320,42 +4320,57 @@ that field, so `B(x)` binds `x` to the only field of `B`. When the record
 has more fields and the name is none of them, the error names the field that
 is not there.
 
-#### A bracket against the name is a field list
+#### What a constructor's bracket holds
 
-A bracket written against a constructor's name, with no space, is its field
-list, and only a constructor with named fields has one. A bracket after a
-space is an ordinary argument. So the text alone says what a bracket is:
+The bracket after a constructor is read the same with a space before it
+and without one. What is in the bracket tells what it is, and the
+declaration tells the rest:
 
 | Written | Means |
 |---|---|
-| `Pod(name, tries)`, `Pod(name = "a")`, `Stats()` | named fields: `Pod` and `Stats` name theirs |
+| `Pod(name = "a")`, `Pod(r, tries = 3)` | named fields: a field list, or an update |
+| `Pod(name, tries)`, `Stats()` | for `Pod` with named fields: the fields, punned; `Stats()` names none |
+| `Span(a, b)`, `Some(x)`, `Ok()` | for a constructor with no named fields: its payload, `Span (a, b)`, `Some x`, `Ok ()` |
 | `Wrap 1`, `Wrap (f x)`, `Some x` | the payload of a constructor with positional fields |
-| `Span (a, b)` | one tuple payload, for `type Span = Span (Int, Int)` |
 | `Rect 1 2` | two positional fields, for `type Rect = Rect Int Int` |
-| `Ok ()` | `Ok` given the unit |
 
-Each wrong spelling is an error that says what to write, and `wand t --fix`
-writes it:
+So `Pod (name = "a")` and `Pod(name = "a")` are one construction, and
+`Some (x)` and `Some(x)` are one pattern. A bracket of bare names is the one
+form the parser cannot read alone. The declaration can be in another file,
+so the bracket is read when the declaration is known: as the fields where
+the constructor has named fields, and as the payload where it does not.
+
+A payload that is a tuple of names takes a bracket of its own, because a
+bracket of names alone is the form above: `Pair ((a, b))` gives `Pair` the
+tuple `(a, b)`. `wand f` writes it that way.
+
+Some spellings are errors whatever the spacing, and each says what to
+write. `wand t --fix` writes it:
 
 ```ocaml
-Wrap(v)                 -- type error: 'Wrap' has no named fields, so a bracket
-                        --   against its name is not a field list: write `Wrap v`
-Span(a, b)              -- ... write `Span (a, b)`
-Rect(1, 2)              -- ... write `Rect 1 2`
-Ok()                    -- ... write `Ok ()`
-Red()                   -- type error: 'Red' takes no arguments ...: write `Red`
-Pod (name = "a")        -- parse error: a field list goes against the
-                        --   constructor's name, with no space: write `Pod(`
+Red()                   -- type error: 'Red' takes no arguments -- write `Red`,
+                        --   with nothing after it
+Rect(1, 2)              -- type error: 'Rect' takes 2 arguments, so write
+                        --   `Rect a1 a2` rather than `Rect (a1, a2)`
+Pod n                   -- type error: 'Pod' has named fields, so a pattern
+                        --   names them: Pod(field, ...) or Pod(field = pattern, ...)
 ```
 
 The same holds in a pattern, a construction and an update, and in a
 declaration, where the bracket shows which it is: `type Pod(name: String)`
-against the name, and `type Wrap = Wrap (List Int)` after a space.
-`type Pod (name: String)` and `Wrap(List Int)` are parse errors that say
-what to write, and `wand t --fix` writes it. A constructor with named fields
-takes nothing after a space, in a pattern as in a construction: `Pod n` and
-`Pod (n)` are one pattern, and both are type errors. The value printer still shows
-a value as `Rect(1, 2)`; that is output, not source.
+holds named fields, and `type Wrap = Wrap (List Int)` a positional one, with
+a space or without. A constructor with named fields takes no payload, in a
+pattern as in a construction: `Pod n` and `Pod (n: Int)` are type errors.
+The space matters in one place: a parameter list, where a space separates
+two parameters. `fn Pod(name) -> name` is one parameter, and
+`fn None (x) -> x` is two. The value printer still shows a value as
+`Rect(1, 2)`; that is output, not source.
+
+`wand f` writes a bracket of names after a constructor it knows to be
+positional as the payload it is: `Some x`, `Span (a, b)`, `Ok ()`. It knows
+`Ok`, `Some` and `Error`, and the constructors the file declares. It writes
+every other bracket of names against the name, `Pod(name, tries)`,
+`Stats()`, because it can be a field list.
 
 #### Named fields in a type with several constructors
 

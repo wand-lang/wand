@@ -61,10 +61,12 @@ let test_one_name_puns () =
     "type B(n: Int)\nmatch B(n = 4) with\n| B(x) -> x" "4";
   value "one field, another name, in a construction"
     "type B(n: Int)\nlet x = 4\n(B(x)).n" "4";
-  (* A constructor that does not name its fields has no field list, so a
-     bracket against its name is refused, with the payload's form (#207). *)
-  expect_error "Some" "match Some 3 with\n| Some(x) -> x\n| None -> 0" "write `Some x`";
-  expect_error "a payload" "type Box = Box String | Empty\nmatch Box \"s\" with\n| Box(s) -> s\n| Empty -> \"\"" "write `Box s`";
+  (* Where the constructor does not name its fields, the name is its
+     payload, with a space before the bracket or without one (#231). *)
+  value "Some" "match Some 3 with\n| Some(x) -> x\n| None -> 0" "3";
+  value "a payload" "type Box = Box String | Empty\nmatch Box \"s\" with\n| Box(s) -> s\n| Empty -> \"\"" "s";
+  value "a payload, spaced" "type Box = Box String | Empty\nmatch Box \"s\" with\n| Box (s) -> s\n| Empty -> \"\"" "s";
+  value "a payload, in a construction" "type Box = Box String | Empty\nlet s = \"t\"\nmatch Box(s) with\n| Box x -> x\n| Empty -> \"\"" "t";
   (* A name that is none of the fields of a larger record is an error that
      says so, at the pattern. *)
   expect_error "another name, in a parameter"
@@ -73,17 +75,20 @@ let test_one_name_puns () =
   expect_error "another name, in a let"
     (run_t ^ "let (Run(x)) = Run(a = 1, b = 2, c = 3)\nx")
     "2:6: constructor 'Run' has no field 'x'";
-  expect_error "a payload after a space, in a parameter"
+  expect_error "a payload, in a parameter"
     (run_t ^ "let f (Run x) = x\nf (Run(a = 1, b = 2, c = 3))")
-    "2:8: 'Run' has named fields, so they go in a bracket against its name";
-  (* `B x` and `B (x)` are one pattern, a payload after a space. Only the
-     second was refused, and `wand f` writes it as the first (#229). *)
-  expect_error "a bare payload to one field"
+    "2:8: 'Run' has named fields, so a pattern names them";
+  (* `B x` is a payload, and `B (x)` the bracket of names that `B(x)` is: a
+     space before it changes nothing (#231). Before that, `B (x)` was a
+     payload too, and `wand f` wrote it as `B x` (#229). *)
+  expect_error "a payload to one field"
     "type B(n: Int)\nmatch B(n = 4) with\n| B x -> x"
-    "3:3: 'B' has named fields, so they go in a bracket against its name";
-  expect_error "a bracketed payload to one field"
-    "type B(n: Int)\nmatch B(n = 4) with\n| B (x) -> x"
-    "3:3: 'B' has named fields, so they go in a bracket against its name"
+    "3:3: 'B' has named fields, so a pattern names them";
+  value "a bracket of a name after a space"
+    "type B(n: Int)\nmatch B(n = 4) with\n| B (x) -> x" "4";
+  expect_error "a payload that is not a name"
+    "type B(n: Int)\nmatch B(n = 4) with\n| B (x: Int) -> x"
+    "3:3: 'B' has named fields, so a pattern names them"
 
 (* ── A `;` on an arm's own line is the arm's (#190) ─────────────────────── *)
 
@@ -255,9 +260,8 @@ let test_unit_payload () =
   value "a user constructor"
     "type T = U Unit | V\nmatch U () with\n| U () -> 1\n| V -> 2" "1";
   value "nested" "match Some (Ok ()) with\n| Some (Ok ()) -> 1\n| _ -> 2" "1";
-  (* Against the name, a bracket is a field list, and neither constructor
-     has fields (#207). *)
-  expect_error "no space" "match Ok () with | Ok() -> 1 | Error _ -> 2" "write `Ok ()`";
+  (* The space changes nothing (#231). *)
+  value "no space" "match Ok() with | Ok() -> 1 | Error _ -> 2" "1";
   expect_error "a constructor that carries nothing"
     "type C = Red | Green\nmatch Red with\n| Red() -> 1\n| Green -> 2" "write `Red`";
   (* `Ok ()` covers `Ok _`, so the two arms are the whole of a Result. *)
